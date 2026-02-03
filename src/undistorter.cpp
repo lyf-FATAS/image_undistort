@@ -98,7 +98,7 @@ void Undistorter::distortPixel(const Eigen::Matrix<double, 3, 3>& K_in,
     case DistortionModel::NONE: {
       xd = x;
       yd = y;
-    }
+    } break;
     case DistortionModel::RADTAN: {
       // Split out parameters for easier reading
       const double& k1 = D[0];
@@ -161,7 +161,7 @@ void Undistorter::distortPixel(const Eigen::Matrix<double, 3, 3>& K_in,
       const double scaling = 1.0 / (1.0 + xi * d);
       xd = x * scaling;
       yd = y * scaling;
-    }
+    } break;
     case DistortionModel::OMNIRADTAN: {
       // Split out parameters for easier reading
       const double& xi = D[0];

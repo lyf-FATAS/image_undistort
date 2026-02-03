@@ -142,7 +142,9 @@ class CameraParametersPair {
 
   bool setOutputFromInput(const double scale);
 
-  bool setOptimalOutputCameraParameters(const double scale);
+  bool setOptimalOutputCameraParameters(
+      const double scale, const double output_fx_for_search = 0.0,
+      const double output_fy_for_search = 0.0);
 
   const DistortionProcessing& distortionProcessing() const;
 
@@ -191,6 +193,16 @@ class StereoCameraParameters {
   void generateCameraInfoMessage(const CameraSide& side, const CameraIO& io,
                                  sensor_msgs::CameraInfo* camera_info) const;
 
+  bool setSharedOutputCameraParameters(
+      const cv::Size& resolution, const Eigen::Matrix<double, 3, 3>& K);
+  void setManualSharedOutputParameters(
+      const cv::Size& resolution, const Eigen::Matrix<double, 3, 3>& K);
+  void clearManualSharedOutputParameters();
+  bool hasManualSharedOutputParameters() const;
+  void setManualOutputFocalLengths(const double fx, const double fy);
+  void clearManualOutputFocalLengths();
+  bool hasManualOutputFocalLengths() const;
+
   const CameraParametersPair& getFirst() const;
   const CameraParametersPair& getSecond() const;
 
@@ -203,6 +215,12 @@ class StereoCameraParameters {
   double scale_;
   CameraParametersPair first_;
   CameraParametersPair second_;
+  bool has_manual_shared_output_;
+  cv::Size manual_output_resolution_;
+  Eigen::Matrix3d manual_output_K_;
+  bool has_manual_output_focal_;
+  double manual_output_fx_;
+  double manual_output_fy_;
 };
 }  // namespace image_undistort
 #endif  // CAMERA_PARAMETERS_H

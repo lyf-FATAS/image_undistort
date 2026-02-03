@@ -1,13 +1,71 @@
 #include "image_undistort/camera_parameters.h"
 #include "image_undistort/undistorter.h"
+#include <sstream>
+#include <limits>
+#include <cmath>
 
 namespace image_undistort {
+
+namespace {
+template <typename Derived>
+std::string matrixToString(const Eigen::MatrixBase<Derived>& mat) {
+  std::ostringstream oss;
+  oss << "[";
+  for (int r = 0; r < mat.rows(); ++r) {
+    if (r > 0) {
+      oss << " ; ";
+    }
+    oss << "[";
+    for (int c = 0; c < mat.cols(); ++c) {
+      if (c > 0) {
+        oss << ", ";
+      }
+      oss << mat(r, c);
+    }
+    oss << "]";
+  }
+  oss << "]";
+  return oss.str();
+}
+
+std::string vectorToString(const std::vector<double>& values) {
+  std::ostringstream oss;
+  oss << "[";
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (i > 0) {
+      oss << ", ";
+    }
+    oss << values[i];
+  }
+  oss << "]";
+  return oss.str();
+}
+
+Eigen::Matrix3d projectToSO3(const Eigen::Matrix3d& R_in) {
+  Eigen::JacobiSVD<Eigen::Matrix3d> svd(
+      R_in, Eigen::ComputeFullU | Eigen::ComputeFullV);
+  Eigen::Matrix3d R = svd.matrixU() * svd.matrixV().transpose();
+  if (R.determinant() < 0.0) {
+    Eigen::Matrix3d U = svd.matrixU();
+    U.col(2) *= -1.0;
+    R = U * svd.matrixV().transpose();
+  }
+  return R;
+}
+
+Eigen::Matrix4d rigidInverse(const Eigen::Matrix4d& T_in) {
+  const Eigen::Matrix3d R = projectToSO3(T_in.topLeftCorner<3, 3>());
+  const Eigen::Vector3d t = T_in.topRightCorner<3, 1>();
+  Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
+  T.topLeftCorner<3, 3>() = R.transpose();
+  T.topRightCorner<3, 1>() = -R.transpose() * t;
+  return T;
+}
+}  // namespace
 
 BaseCameraParameters::BaseCameraParameters(const ros::NodeHandle& nh,
                                            const std::string& camera_namespace,
                                            const bool invert_T) {
-  ROS_INFO("Loading camera parameters");
-
   XmlRpc::XmlRpcValue K_in;
   bool K_loaded = false;
   if (nh.getParam(camera_namespace + "/K", K_in)) {
@@ -45,19 +103,40 @@ BaseCameraParameters::BaseCameraParameters(const ros::NodeHandle& nh,
   } else {
     throw std::runtime_error("Could not find camera resolution");
   }
+  ROS_INFO_STREAM("[InputCam] " << camera_namespace << " resolution="
+                  << resolution_.width << "x" << resolution_.height
+                  << " K=[" << K_(0, 0) << "," << K_(1, 1) << ","
+                  << K_(0, 2) << "," << K_(1, 2) << "]");
 
   XmlRpc::XmlRpcValue T_in;
   bool T_loaded = false;
-  if (nh.getParam(camera_namespace + "/T_cn_cnm1", T_in) ||
-      nh.getParam(camera_namespace + "/T", T_in)) {
+  if (nh.getParam(camera_namespace + "/T_cam_imu", T_in)) {
+    Eigen::Matrix4d raw_T_cam_imu;
+    xmlRpcToMatrix(T_in, &raw_T_cam_imu);
+    T_ = rigidInverse(raw_T_cam_imu);
+    T_loaded = true;
+  } else if (nh.getParam(camera_namespace + "/T_imu_cam", T_in)) {
+    Eigen::Matrix4d raw_T_imu_cam;
+    xmlRpcToMatrix(T_in, &raw_T_imu_cam);
+    T_ = raw_T_imu_cam;
+    T_.topLeftCorner<3, 3>() = projectToSO3(T_.topLeftCorner<3, 3>());
+    T_loaded = true;
+  } else if (nh.getParam(camera_namespace + "/T_cn_cnm1", T_in) ||
+             nh.getParam(camera_namespace + "/T", T_in)) {
     xmlRpcToMatrix(T_in, &T_);
     T_loaded = true;
+    ROS_WARN_STREAM("Camera " << camera_namespace
+                    << " loaded transform from T_cn_cnm1/T; this is a relative"
+                       " chain transform and may be invalid unless pre-composed"
+                       " to a common frame.");
   } else {
     T_ = Eigen::Matrix4d::Identity();
+    ROS_WARN_STREAM("Camera " << camera_namespace
+                    << " has no transform, using identity");
   }
 
   if (invert_T) {
-    T_ = T_.inverse();
+    T_ = rigidInverse(T_);
   }
 
   XmlRpc::XmlRpcValue P_in;
@@ -376,25 +455,56 @@ bool CameraParametersPair::setOutputFromInput(const double scale) {
 }
 
 bool CameraParametersPair::setOptimalOutputCameraParameters(
-    const double scale) {
+    const double scale, const double output_fx_for_search,
+    const double output_fy_for_search) {
+  constexpr bool kVerboseAutoOutSearch = false;
   if (!valid(CameraIO::INPUT)) {
     ROS_ERROR(
         "Optimal output camera parameters cannot be set until the input camera "
         "parameters have been given");
     return false;
   }
+
   cv::Size resolution_estimate(
-      std::ceil(input_ptr_->resolution().width * scale),
-      std::ceil(input_ptr_->resolution().height * scale));
-  double focal_length =
+      std::ceil(input_ptr_->resolution().width * 0.1),
+      std::ceil(input_ptr_->resolution().height * 0.1));
+  resolution_estimate.width = std::max(1, resolution_estimate.width);
+  resolution_estimate.height = std::max(1, resolution_estimate.height);
+
+  const double fallback_focal_length =
       scale * (input_ptr_->K()(0, 0) + input_ptr_->K()(1, 1)) / 2;
+  const bool use_manual_focal_for_search =
+      (output_fx_for_search > 0.0 && output_fy_for_search > 0.0);
+  const double fx_for_search =
+      use_manual_focal_for_search ? output_fx_for_search : fallback_focal_length;
+  const double fy_for_search =
+      use_manual_focal_for_search ? output_fy_for_search : fallback_focal_length;
+  const double focal_for_translation = 0.5 * (fx_for_search + fy_for_search);
+  const std::string auto_out_tag = "[AutoOut] ";
+  if (kVerboseAutoOutSearch) {
+    ROS_INFO_STREAM(auto_out_tag << "========== BEGIN =========="
+                    << " scale=" << scale
+                    << " input_resolution=" << input_ptr_->resolution().width
+                    << "x" << input_ptr_->resolution().height
+                    << " focal_length=[" << fx_for_search << ","
+                    << fy_for_search << "]"
+                    << " distortion_model="
+                    << static_cast<int>(input_ptr_->distortionModel()));
+    ROS_INFO_STREAM(auto_out_tag << "input_K="
+                    << matrixToString(input_ptr_->K()));
+    ROS_INFO_STREAM(auto_out_tag << "input_R="
+                    << matrixToString(input_ptr_->R()));
+    ROS_INFO_STREAM(auto_out_tag << "input_p=["
+                    << input_ptr_->p().transpose() << "]");
+  }
+
   Eigen::Matrix<double, 3, 4> P = Eigen::Matrix<double, 3, 4>::Zero();
-  P(0, 0) = focal_length;
-  P(1, 1) = focal_length;
+  P(0, 0) = fx_for_search;
+  P(1, 1) = fy_for_search;
   P(2, 2) = 1;
   P(0, 2) = static_cast<double>(resolution_estimate.width) / 2.0;
   P(1, 2) = static_cast<double>(resolution_estimate.height) / 2.0;
-  P.topRightCorner<3, 1>() = focal_length * input_ptr_->p();
+  P.topRightCorner<3, 1>() = focal_for_translation * input_ptr_->p();
 
   std::vector<double> D;
   if (distortion_processing_ == DistortionProcessing::UNDISTORT) {
@@ -402,64 +512,305 @@ bool CameraParametersPair::setOptimalOutputCameraParameters(
   } else {
     D = std::vector<double>(7, 0);
   }
+  if (kVerboseAutoOutSearch) {
+    ROS_INFO_STREAM(auto_out_tag << "distortion_coeffs="
+                    << vectorToString(D));
+  }
 
-  // Find the resolution of the output image
-  // Thanks to weird corner cases this is way more complex then it should be.
-  // The general case is even more of a nightmare, so we constrain the problem
-  // such that the center of focus must be in the center of the final image.
-  // As we are missing the forward projection model we iteratively estimate
-  // image size assuming a linear relationship between warping and size at each
-  // step
+  const double base_target_half_width =
+      static_cast<double>(input_ptr_->resolution().width) / 2.0;
+  const double base_target_half_height =
+      static_cast<double>(input_ptr_->resolution().height) / 2.0;
+  double target_half_width = base_target_half_width;
+  double target_half_height = base_target_half_height;
+
+  if ((input_ptr_->distortionModel() == DistortionModel::OMNI ||
+       input_ptr_->distortionModel() == DistortionModel::OMNIRADTAN) &&
+      !D.empty() && D[0] > 1e-9) {
+    const double approx_max_x = input_ptr_->K()(0, 0) / D[0];
+    const double approx_max_y = input_ptr_->K()(1, 1) / D[0];
+    constexpr double kOmniTargetSafetyMargin = 0.98;
+    target_half_width = std::min(target_half_width,
+                                 approx_max_x * kOmniTargetSafetyMargin);
+    target_half_height = std::min(target_half_height,
+                                  approx_max_y * kOmniTargetSafetyMargin);
+    if (kVerboseAutoOutSearch) {
+      ROS_INFO_STREAM(
+          auto_out_tag << "omni bound approx max_offset=["
+          << approx_max_x << "," << approx_max_y << "] base_target_half=["
+          << base_target_half_width << "," << base_target_half_height
+          << "] effective_target_half=[" << target_half_width << ","
+          << target_half_height << "]");
+    }
+  }
+
+  target_half_width = std::max(1.0, target_half_width);
+  target_half_height = std::max(1.0, target_half_height);
+
+  constexpr double kAutoResolutionCapMultiplier = 3.0;
+  const int max_output_width =
+      std::max(1, static_cast<int>(std::ceil(
+                      std::max(1.0, scale) *
+                      static_cast<double>(input_ptr_->resolution().width) *
+                      kAutoResolutionCapMultiplier)));
+  const int max_output_height =
+      std::max(1, static_cast<int>(std::ceil(
+                      std::max(1.0, scale) *
+                      static_cast<double>(input_ptr_->resolution().height) *
+                      kAutoResolutionCapMultiplier)));
+  resolution_estimate.width = std::min(resolution_estimate.width, max_output_width);
+  resolution_estimate.height =
+      std::min(resolution_estimate.height, max_output_height);
+
+  if (kVerboseAutoOutSearch) {
+    ROS_INFO_STREAM(auto_out_tag << "auto resolution caps width<="
+                    << max_output_width << " height<=" << max_output_height);
+  }
+
+  double prev_max_x = -1.0;
+  double prev_max_y = -1.0;
+  int stable_x_count = 0;
+  int stable_y_count = 0;
+  const double saturation_rel_tol = 0.005;  // 0.5%
+  const int saturation_stable_iters = 5;
+  bool width_cap_warned = false;
+  bool height_cap_warned = false;
+
+  // Find the resolution of the output image.
   for (size_t i = 0; i < kFocalLengthEstimationAttempts; ++i) {
-    // get list of edge points to check
-    std::vector<Eigen::Vector2d, Eigen::aligned_allocator<Eigen::Vector2d>>
-        pixel_locations;
-    for (size_t v = 0; v < resolution_estimate.height; ++v) {
-      pixel_locations.emplace_back(0, v);
-      pixel_locations.emplace_back(resolution_estimate.width - 1, v);
-    }
-    for (size_t u = 1; u < (resolution_estimate.width - 1); ++u) {
-      pixel_locations.emplace_back(u, 0);
-      pixel_locations.emplace_back(u, resolution_estimate.height - 1);
+    double max_x = 0.0;
+    double max_y = 0.0;
+    double min_distorted_x = std::numeric_limits<double>::infinity();
+    double max_distorted_x = -std::numeric_limits<double>::infinity();
+    double min_distorted_y = std::numeric_limits<double>::infinity();
+    double max_distorted_y = -std::numeric_limits<double>::infinity();
+    size_t non_finite_count = 0;
+    size_t valid_x_count = 0;
+    size_t valid_y_count = 0;
+
+    const int width_est = std::max(1, resolution_estimate.width);
+    const int height_est = std::max(1, resolution_estimate.height);
+
+    // X extrema come from left/right boundaries.
+    for (int v = 0; v < height_est; ++v) {
+      for (int edge = 0; edge < 2; ++edge) {
+        const int u = (edge == 0) ? 0 : (width_est - 1);
+        if (edge == 1 && width_est == 1) {
+          continue;
+        }
+        Eigen::Vector2d distorted_pixel_location;
+        Undistorter::distortPixel(input_ptr_->K(), input_ptr_->R(), P,
+                                  input_ptr_->distortionModel(), D,
+                                  Eigen::Vector2d(u, v),
+                                  &distorted_pixel_location);
+        if (!std::isfinite(distorted_pixel_location.x()) ||
+            !std::isfinite(distorted_pixel_location.y())) {
+          ++non_finite_count;
+          continue;
+        }
+        ++valid_x_count;
+        min_distorted_x = std::min(min_distorted_x, distorted_pixel_location.x());
+        max_distorted_x = std::max(max_distorted_x, distorted_pixel_location.x());
+        min_distorted_y = std::min(min_distorted_y, distorted_pixel_location.y());
+        max_distorted_y = std::max(max_distorted_y, distorted_pixel_location.y());
+        max_x = std::max(
+            max_x, std::abs(base_target_half_width - distorted_pixel_location.x()));
+      }
     }
 
-    // find extreme points
-    double max_x = 0;
-    double max_y = 0;
-    for (Eigen::Vector2d pixel_location : pixel_locations) {
-      Eigen::Vector2d distorted_pixel_location;
-      Undistorter::distortPixel(input_ptr_->K(), input_ptr_->R(), P,
-                                input_ptr_->distortionModel(), D,
-                                pixel_location, &distorted_pixel_location);
-
-      max_x = std::max(
-          max_x,
-          std::abs(static_cast<double>(input_ptr_->resolution().width) / 2.0 -
-                   distorted_pixel_location.x()));
-      max_y = std::max(
-          max_y,
-          std::abs(static_cast<double>(input_ptr_->resolution().height) / 2.0 -
-                   distorted_pixel_location.y()));
+    // Y extrema come from top/bottom boundaries.
+    for (int u = 0; u < width_est; ++u) {
+      for (int edge = 0; edge < 2; ++edge) {
+        const int v = (edge == 0) ? 0 : (height_est - 1);
+        if (edge == 1 && height_est == 1) {
+          continue;
+        }
+        Eigen::Vector2d distorted_pixel_location;
+        Undistorter::distortPixel(input_ptr_->K(), input_ptr_->R(), P,
+                                  input_ptr_->distortionModel(), D,
+                                  Eigen::Vector2d(u, v),
+                                  &distorted_pixel_location);
+        if (!std::isfinite(distorted_pixel_location.x()) ||
+            !std::isfinite(distorted_pixel_location.y())) {
+          ++non_finite_count;
+          continue;
+        }
+        ++valid_y_count;
+        min_distorted_x = std::min(min_distorted_x, distorted_pixel_location.x());
+        max_distorted_x = std::max(max_distorted_x, distorted_pixel_location.x());
+        min_distorted_y = std::min(min_distorted_y, distorted_pixel_location.y());
+        max_distorted_y = std::max(max_distorted_y, distorted_pixel_location.y());
+        max_y = std::max(
+            max_y, std::abs(base_target_half_height - distorted_pixel_location.y()));
+      }
     }
 
-    // change resolution estimate so that extreme points lie on edges (under
-    // the aforementioned linear assumption)
+    if (valid_x_count == 0 || valid_y_count == 0) {
+      ROS_ERROR_STREAM(
+          auto_out_tag << "failed: no finite edge samples"
+          << " valid_x_count=" << valid_x_count
+          << " valid_y_count=" << valid_y_count
+          << " non_finite_count=" << non_finite_count);
+      return false;
+    }
+    if (max_x < 1e-9 || max_y < 1e-9) {
+      ROS_ERROR_STREAM(auto_out_tag << "failed: degenerate "
+                       << "max_x=" << max_x << " max_y=" << max_y);
+      return false;
+    }
+    if (!std::isfinite(min_distorted_x)) {
+      min_distorted_x = 0.0;
+      max_distorted_x = 0.0;
+      min_distorted_y = 0.0;
+      max_distorted_y = 0.0;
+    }
+
+    constexpr double kMinScalePerIter = 0.7;
+    constexpr double kMaxScalePerIter = 1.4;
+    const double raw_width_scale = target_half_width / max_x;
+    const double raw_height_scale = target_half_height / max_y;
+    const double width_scale =
+        std::min(kMaxScalePerIter, std::max(kMinScalePerIter, raw_width_scale));
+    const double height_scale = std::min(
+        kMaxScalePerIter, std::max(kMinScalePerIter, raw_height_scale));
+
     cv::Size resolution_update;
-    resolution_update.width = std::floor(
-        static_cast<double>(resolution_estimate.width) *
-        std::abs(static_cast<double>(input_ptr_->resolution().width) - max_x) /
-        (static_cast<double>(input_ptr_->resolution().width) / 2.0));
-    resolution_update.height = std::floor(
-        static_cast<double>(resolution_estimate.height) *
-        std::abs(static_cast<double>(input_ptr_->resolution().height) - max_y) /
-        (static_cast<double>(input_ptr_->resolution().height) / 2.0));
+    resolution_update.width = std::max(
+        1, static_cast<int>(std::floor(
+               static_cast<double>(resolution_estimate.width) * width_scale)));
+    resolution_update.height = std::max(
+        1, static_cast<int>(std::floor(
+               static_cast<double>(resolution_estimate.height) * height_scale)));
+
+    double rel_change_x = std::numeric_limits<double>::infinity();
+    double rel_change_y = std::numeric_limits<double>::infinity();
+    if (prev_max_x > 0.0) {
+      rel_change_x = std::abs(max_x - prev_max_x) / std::max(1.0, prev_max_x);
+      stable_x_count =
+          (rel_change_x < saturation_rel_tol) ? (stable_x_count + 1) : 0;
+    }
+    if (prev_max_y > 0.0) {
+      rel_change_y = std::abs(max_y - prev_max_y) / std::max(1.0, prev_max_y);
+      stable_y_count =
+          (rel_change_y < saturation_rel_tol) ? (stable_y_count + 1) : 0;
+    }
+
+    const double target_err_x =
+        std::abs(max_x - target_half_width) / std::max(1.0, target_half_width);
+    const double target_err_y =
+        std::abs(max_y - target_half_height) / std::max(1.0, target_half_height);
+    const bool saturated_x =
+        (stable_x_count >= saturation_stable_iters) &&
+        (target_err_x < saturation_rel_tol || max_x < target_half_width);
+    const bool saturated_y =
+        (stable_y_count >= saturation_stable_iters) &&
+        (target_err_y < saturation_rel_tol || max_y < target_half_height);
+
+    if (saturated_x && resolution_update.width != resolution_estimate.width) {
+      if (kVerboseAutoOutSearch) {
+        ROS_WARN_STREAM(
+            auto_out_tag << "width saturated near max_x="
+            << max_x << " (target=" << target_half_width
+            << "), freezing width at " << resolution_estimate.width);
+      }
+      resolution_update.width = resolution_estimate.width;
+    }
+    if (saturated_y && resolution_update.height != resolution_estimate.height) {
+      if (kVerboseAutoOutSearch) {
+        ROS_WARN_STREAM(
+            auto_out_tag << "height saturated near max_y="
+            << max_y << " (target=" << target_half_height
+            << "), freezing height at " << resolution_estimate.height);
+      }
+      resolution_update.height = resolution_estimate.height;
+    }
+
+    if (resolution_update.width > max_output_width) {
+      if (!width_cap_warned) {
+        if (kVerboseAutoOutSearch) {
+          ROS_WARN_STREAM(
+              auto_out_tag << "width hit hard cap ("
+              << max_output_width << "), clamping automatic estimate");
+        }
+        width_cap_warned = true;
+      }
+      resolution_update.width = max_output_width;
+    }
+    if (resolution_update.height > max_output_height) {
+      if (!height_cap_warned) {
+        if (kVerboseAutoOutSearch) {
+          ROS_WARN_STREAM(
+              auto_out_tag << "height hit hard cap ("
+              << max_output_height << "), clamping automatic estimate");
+        }
+        height_cap_warned = true;
+      }
+      resolution_update.height = max_output_height;
+    }
+
+    const double width_growth =
+        static_cast<double>(resolution_update.width) /
+        std::max(1, resolution_estimate.width);
+    const double height_growth =
+        static_cast<double>(resolution_update.height) /
+        std::max(1, resolution_estimate.height);
+
+    prev_max_x = max_x;
+    prev_max_y = max_y;
+
+    if (kVerboseAutoOutSearch && saturated_x && saturated_y) {
+      ROS_INFO_STREAM(
+          auto_out_tag << "both dimensions saturated at iter="
+          << i << " (max_x=" << max_x << ", target_x=" << target_half_width
+          << ", max_y=" << max_y << ", target_y=" << target_half_height
+          << "), stopping updates");
+    }
 
     if (resolution_update == resolution_estimate) {
+      if (kVerboseAutoOutSearch) {
+        ROS_INFO_STREAM(auto_out_tag << "converged at iter=" << i
+                        << " resolution=" << resolution_estimate.width << "x"
+                        << resolution_estimate.height << " max_x=" << max_x
+                        << " max_y=" << max_y << " finite_range_x=["
+                        << min_distorted_x << "," << max_distorted_x
+                        << "] finite_range_y=[" << min_distorted_y << ","
+                        << max_distorted_y << "] non_finite_count="
+                        << non_finite_count << " rel_change=["
+                        << rel_change_x << "," << rel_change_y
+                        << "] stable_count=[" << stable_x_count << ","
+                        << stable_y_count << "] target_half=["
+                        << target_half_width << "," << target_half_height
+                        << "]");
+      }
       break;
     } else {
+      if (kVerboseAutoOutSearch && (i < 5 || (i % 10) == 0)) {
+        ROS_INFO_STREAM(auto_out_tag << "iter=" << i
+                        << " resolution " << resolution_estimate.width << "x"
+                        << resolution_estimate.height << " -> "
+                        << resolution_update.width << "x"
+                        << resolution_update.height << " growth=["
+                        << width_growth << "," << height_growth
+                        << "] max_x=" << max_x << " max_y=" << max_y
+                        << " finite_range_x=[" << min_distorted_x << ","
+                        << max_distorted_x << "] finite_range_y=["
+                        << min_distorted_y << "," << max_distorted_y
+                        << "] non_finite_count=" << non_finite_count
+                        << " rel_change=[" << rel_change_x << ","
+                        << rel_change_y << "] stable_count=["
+                        << stable_x_count << "," << stable_y_count
+                        << "] raw_scale=[" << raw_width_scale << ","
+                        << raw_height_scale << "] target_half=["
+                        << target_half_width << "," << target_half_height
+                        << "]");
+      }
       resolution_estimate = resolution_update;
       P(0, 2) = static_cast<double>(resolution_estimate.width) / 2.0;
       P(1, 2) = static_cast<double>(resolution_estimate.height) / 2.0;
+      if (kVerboseAutoOutSearch && i < 3) {
+        ROS_INFO_STREAM(auto_out_tag << "iter=" << i
+                        << " updated_P=" << matrixToString(P));
+      }
     }
   }
 
@@ -468,7 +819,14 @@ bool CameraParametersPair::setOptimalOutputCameraParameters(
   Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
   T.topRightCorner<3, 1>() = input_ptr_->p();
 
-  return setOutputCameraParameters(resolution_estimate, T, K);
+  const bool ok = setOutputCameraParameters(resolution_estimate, T, K);
+  if (kVerboseAutoOutSearch) {
+    ROS_INFO_STREAM(auto_out_tag << "resolution=" << resolution_estimate.width
+                    << "x" << resolution_estimate.height << " K=["
+                    << K(0, 0) << "," << K(1, 1) << "," << K(0, 2) << ","
+                    << K(1, 2) << "]");
+  }
+  return ok;
 }
 
 void CameraParametersPair::generateCameraInfoMessage(
@@ -546,7 +904,13 @@ bool CameraParametersPair::operator!=(const CameraParametersPair& B) const {
 }
 
 StereoCameraParameters::StereoCameraParameters(const double scale)
-    : scale_(scale){};
+    : scale_(scale),
+      has_manual_shared_output_(false),
+      manual_output_resolution_(0, 0),
+      manual_output_K_(Eigen::Matrix3d::Zero()),
+      has_manual_output_focal_(false),
+      manual_output_fx_(0.0),
+      manual_output_fy_(0.0){};
 
 bool StereoCameraParameters::setInputCameraParameters(
     const ros::NodeHandle& nh, const std::string& camera_namespace,
@@ -616,6 +980,53 @@ void StereoCameraParameters::generateCameraInfoMessage(
   }
 }
 
+bool StereoCameraParameters::setSharedOutputCameraParameters(
+    const cv::Size& resolution, const Eigen::Matrix<double, 3, 3>& K) {
+  if (!valid(CameraSide::FIRST, CameraIO::OUTPUT) ||
+      !valid(CameraSide::SECOND, CameraIO::OUTPUT)) {
+    ROS_ERROR(
+        "Cannot override stereo output camera parameters before rectification "
+        "outputs are available");
+    return false;
+  }
+
+  const bool ok_first = first_.setOutputCameraParameters(
+      resolution, first_.getOutputPtr()->T(), K);
+  const bool ok_second = second_.setOutputCameraParameters(
+      resolution, second_.getOutputPtr()->T(), K);
+  return ok_first && ok_second;
+}
+
+void StereoCameraParameters::setManualSharedOutputParameters(
+    const cv::Size& resolution, const Eigen::Matrix<double, 3, 3>& K) {
+  has_manual_shared_output_ = true;
+  manual_output_resolution_ = resolution;
+  manual_output_K_ = K;
+}
+
+void StereoCameraParameters::clearManualSharedOutputParameters() {
+  has_manual_shared_output_ = false;
+}
+
+bool StereoCameraParameters::hasManualSharedOutputParameters() const {
+  return has_manual_shared_output_;
+}
+
+void StereoCameraParameters::setManualOutputFocalLengths(const double fx,
+                                                         const double fy) {
+  has_manual_output_focal_ = true;
+  manual_output_fx_ = fx;
+  manual_output_fy_ = fy;
+}
+
+void StereoCameraParameters::clearManualOutputFocalLengths() {
+  has_manual_output_focal_ = false;
+}
+
+bool StereoCameraParameters::hasManualOutputFocalLengths() const {
+  return has_manual_output_focal_;
+}
+
 bool StereoCameraParameters::valid() const {
   return first_.valid() && second_.valid();
 }
@@ -629,6 +1040,19 @@ bool StereoCameraParameters::valid(const CameraSide& side,
 }
 
 bool StereoCameraParameters::generateRectificationParameters() {
+  constexpr bool kVerboseRectifyLogs = false;
+  const std::string rectify_tag = "[Rectify] ";
+  if (kVerboseRectifyLogs) {
+    ROS_INFO_STREAM(rectify_tag << "========== BEGIN ==========");
+    ROS_INFO_STREAM(rectify_tag << "first_input_p=["
+                    << first_.getInputPtr()->p().transpose()
+                    << "] second_input_p=["
+                    << second_.getInputPtr()->p().transpose() << "]");
+    ROS_INFO_STREAM(rectify_tag << "first_input_R="
+                    << matrixToString(first_.getInputPtr()->R()));
+    ROS_INFO_STREAM(rectify_tag << "second_input_R="
+                    << matrixToString(second_.getInputPtr()->R()));
+  }
   if (first_.getInputPtr()->p().isApprox(second_.getInputPtr()->p())) {
     ROS_ERROR(
         "Stereo rectification cannot be performed on cameras with a baseline "
@@ -636,20 +1060,70 @@ bool StereoCameraParameters::generateRectificationParameters() {
     return false;
   }
 
-  // twist inputs to align on x axis
-  Eigen::Vector3d x = first_.getInputPtr()->p() - second_.getInputPtr()->p();
-  Eigen::Vector3d y = first_.getInputPtr()->R().col(2).cross(x);
+  // Build rectification basis from the ordered stereo pair:
+  // x points from first -> second camera, so first stays on the left
+  // (negative x) side in the rectified frame.
+  Eigen::Vector3d x = second_.getInputPtr()->p() - first_.getInputPtr()->p();
+  Eigen::Vector3d y = second_.getInputPtr()->R().col(2).cross(x);
+  if (y.norm() < 1e-12) {
+    // Fallback for near-degenerate cases where second optical axis is
+    // almost parallel to the baseline.
+    y = first_.getInputPtr()->R().col(2).cross(x);
+  }
   Eigen::Vector3d z = x.cross(y);
+  const double x_norm = x.norm();
+  const double y_norm = y.norm();
+  const double z_norm = z.norm();
+  if (x_norm < 1e-12 || y_norm < 1e-12 || z_norm < 1e-12) {
+    ROS_ERROR_STREAM(rectify_tag
+                     << "degenerate rectification basis: norms x="
+                     << x_norm << " y=" << y_norm << " z=" << z_norm);
+    return false;
+  }
 
   Eigen::Matrix4d T = Eigen::Matrix4d::Identity();
   T.topLeftCorner<3, 3>() << x.normalized(), y.normalized(), z.normalized();
+  if (kVerboseRectifyLogs) {
+    ROS_INFO_STREAM(rectify_tag << "basis initial x=[" << x.transpose()
+                    << "] y=[" << y.transpose() << "] z=["
+                    << z.transpose() << "]");
+    ROS_INFO_STREAM(rectify_tag << "basis norms x=" << x_norm
+                    << " y=" << y_norm << " z=" << z_norm);
+  }
+  const Eigen::Matrix3d rect_R = T.topLeftCorner<3, 3>();
+  const double rect_det = rect_R.determinant();
+  const double rect_orth_err =
+      (rect_R.transpose() * rect_R - Eigen::Matrix3d::Identity()).norm();
+  if (kVerboseRectifyLogs) {
+    ROS_INFO_STREAM(rectify_tag << "matrix initial R="
+                    << matrixToString(rect_R));
+    ROS_INFO_STREAM(rectify_tag << "matrix det(R)="
+                    << rect_det << " orth_err=" << rect_orth_err);
+  }
 
-  // took wrong camera as left (redo other way round)
-  if (T(0, 0) < 0) {
-    x = second_.getInputPtr()->p() - first_.getInputPtr()->p();
-    y = second_.getInputPtr()->R().col(2).cross(x);
-    z = x.cross(y);
-    T.topLeftCorner<3, 3>() << x.normalized(), y.normalized(), z.normalized();
+  // Enforce ROS optical-style y-down in world/IMU frame (+Z is up):
+  // require y·up < 0. Flip y/z together to keep a right-handed basis.
+  const Eigen::Vector3d world_up = Eigen::Vector3d::UnitZ();
+  const double y_dot_up_before = T.topLeftCorner<3, 3>().col(1).dot(world_up);
+  if (kVerboseRectifyLogs) {
+    ROS_INFO_STREAM(rectify_tag << "y-axis dot world_up before constraint="
+                    << y_dot_up_before);
+  }
+  if (y_dot_up_before > 0.0) {
+    T.topLeftCorner<3, 3>().col(1) *= -1.0;
+    T.topLeftCorner<3, 3>().col(2) *= -1.0;
+    if (kVerboseRectifyLogs) {
+      ROS_INFO_STREAM(rectify_tag
+                      << "applied y-down constraint (flipped y/z)");
+      ROS_INFO_STREAM(rectify_tag << "matrix after y-down R="
+                      << matrixToString(T.topLeftCorner<3, 3>()));
+    }
+  }
+  const double y_dot_up_after =
+      T.topLeftCorner<3, 3>().col(1).dot(world_up);
+  if (kVerboseRectifyLogs) {
+    ROS_INFO_STREAM(rectify_tag << "y-axis dot world_up after constraint="
+                    << y_dot_up_after);
   }
 
   first_.setInputCameraParameters(
@@ -660,10 +1134,50 @@ bool StereoCameraParameters::generateRectificationParameters() {
       second_.getInputPtr()->resolution(),
       T.inverse() * second_.getInputPtr()->T(), second_.getInputPtr()->K(),
       second_.getInputPtr()->D(), second_.getInputPtr()->distortionModel());
+  if (kVerboseRectifyLogs) {
+    ROS_INFO_STREAM(rectify_tag << "rectified first_p=["
+                    << first_.getInputPtr()->p().transpose() << "] second_p=["
+                    << second_.getInputPtr()->p().transpose() << "]");
+    ROS_INFO_STREAM(
+        rectify_tag << "rectified baseline="
+                    << (first_.getInputPtr()->p() - second_.getInputPtr()->p())
+                           .transpose());
+  }
+
+  if (has_manual_shared_output_) {
+    if (manual_output_resolution_.width <= 0 ||
+        manual_output_resolution_.height <= 0) {
+      ROS_ERROR("Manual output override has invalid resolution");
+      return false;
+    }
+    if (!first_.setOutputCameraParameters(manual_output_resolution_,
+                                          first_.getInputPtr()->T(),
+                                          manual_output_K_) ||
+        !second_.setOutputCameraParameters(manual_output_resolution_,
+                                           second_.getInputPtr()->T(),
+                                           manual_output_K_)) {
+      ROS_ERROR("Failed to apply manual stereo output parameters");
+      return false;
+    }
+    ROS_INFO_STREAM("[RectifyOut] resolution="
+                    << manual_output_resolution_.width << "x"
+                    << manual_output_resolution_.height << " K=["
+                    << manual_output_K_(0, 0) << "," << manual_output_K_(1, 1)
+                    << "," << manual_output_K_(0, 2) << ","
+                    << manual_output_K_(1, 2) << "] (manual)");
+    return true;
+  }
+
+  const double output_fx_for_search =
+      has_manual_output_focal_ ? manual_output_fx_ : 0.0;
+  const double output_fy_for_search =
+      has_manual_output_focal_ ? manual_output_fy_ : 0.0;
 
   // set individual outputs
-  if (!first_.setOptimalOutputCameraParameters(scale_) ||
-      !second_.setOptimalOutputCameraParameters(scale_)) {
+  if (!first_.setOptimalOutputCameraParameters(
+          scale_, output_fx_for_search, output_fy_for_search) ||
+      !second_.setOptimalOutputCameraParameters(
+          scale_, output_fx_for_search, output_fy_for_search)) {
     ROS_ERROR("Automatic generation of stereo output parameters failed");
     return false;
   }
@@ -673,6 +1187,17 @@ bool StereoCameraParameters::generateRectificationParameters() {
                                second_.getOutputPtr()->resolution().width),
                       std::min(first_.getOutputPtr()->resolution().height,
                                second_.getOutputPtr()->resolution().height));
+  if (kVerboseRectifyLogs) {
+    ROS_INFO_STREAM(rectify_tag << "individual outputs first="
+                    << first_.getOutputPtr()->resolution().width << "x"
+                    << first_.getOutputPtr()->resolution().height
+                    << " second="
+                    << second_.getOutputPtr()->resolution().width << "x"
+                    << second_.getOutputPtr()->resolution().height);
+    ROS_INFO_STREAM(rectify_tag << "individual K first="
+                    << matrixToString(first_.getOutputPtr()->K())
+                    << " second=" << matrixToString(second_.getOutputPtr()->K()));
+  }
 
   Eigen::Matrix3d K = Eigen::Matrix3d::Zero();
   K(0, 0) = std::max(first_.getOutputPtr()->K()(0, 0),
@@ -690,6 +1215,9 @@ bool StereoCameraParameters::generateRectificationParameters() {
     ROS_ERROR("Automatic generation of stereo output parameters failed");
     return false;
   }
+  ROS_INFO_STREAM("[RectifyOut] resolution=" << resolution.width << "x"
+                  << resolution.height << " K=[" << K(0, 0) << ","
+                  << K(1, 1) << "," << K(0, 2) << "," << K(1, 2) << "]");
 
   return true;
 }

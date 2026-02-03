@@ -3,6 +3,69 @@
 
 namespace image_undistort {
 
+namespace {
+enum class OutputOverrideMode { kDisabled, kFxFyOnly, kFull };
+
+bool classifyOutputOverride(const bool output_override, const double fx,
+                            const double fy, const double cx,
+                            const double cy, const int width,
+                            const int height, OutputOverrideMode* mode,
+                            std::string* error) {
+  if (!output_override) {
+    *mode = OutputOverrideMode::kDisabled;
+    return true;
+  }
+
+  if (fx <= 0.0 || fy <= 0.0) {
+    if (error != nullptr) {
+      *error = "output_override=true requires output_fx and output_fy > 0";
+    }
+    return false;
+  }
+
+  const bool has_cx = cx > 0.0;
+  const bool has_cy = cy > 0.0;
+  const bool has_width = width > 0;
+  const bool has_height = height > 0;
+
+  if (has_cx != has_cy) {
+    if (error != nullptr) {
+      *error = "output_cx and output_cy must be both set or both unset";
+    }
+    return false;
+  }
+  if (has_width != has_height) {
+    if (error != nullptr) {
+      *error =
+          "output_width and output_height must be both set or both unset";
+    }
+    return false;
+  }
+
+  if (!has_cx && !has_width) {
+    *mode = OutputOverrideMode::kFxFyOnly;
+    return true;
+  }
+  if (has_cx && has_width) {
+    *mode = OutputOverrideMode::kFull;
+    return true;
+  }
+
+  if (error != nullptr) {
+    *error =
+        "only three modes are allowed: "
+        "(1) output_override=false, "
+        "(2) output_override=true with fx/fy only, "
+        "(3) output_override=true with fx/fy/cx/cy/width/height all set";
+  }
+  return false;
+}
+
+bool hasFullManualOutputOverride(const OutputOverrideMode mode) {
+  return mode == OutputOverrideMode::kFull;
+}
+}  // namespace
+
 // needed so that topic filters can be initalized in the constructor
 int StereoUndistort::getQueueSize() const {
   int queue_size;
@@ -93,6 +156,55 @@ StereoUndistort::StereoUndistort(const ros::NodeHandle& nh,
     ROS_ERROR("Second input frame cannot be blank, setting to default");
     second_input_frame_ = kDefaultSecondInputFrame;
   }
+  nh_private_.param("output_override", output_override_, kDefaultOutputOverride);
+  nh_private_.param("output_fx", output_fx_, kDefaultOutputFx);
+  nh_private_.param("output_fy", output_fy_, kDefaultOutputFy);
+  nh_private_.param("output_cx", output_cx_, kDefaultOutputCx);
+  nh_private_.param("output_cy", output_cy_, kDefaultOutputCy);
+  nh_private_.param("output_width", output_width_, kDefaultOutputWidth);
+  nh_private_.param("output_height", output_height_, kDefaultOutputHeight);
+  if (output_override_) {
+    ROS_INFO_STREAM("[OutputOverrideReq] fx=" << output_fx_
+                    << " fy=" << output_fy_ << " cx=" << output_cx_
+                    << " cy=" << output_cy_ << " width=" << output_width_
+                    << " height=" << output_height_);
+  }
+  OutputOverrideMode output_override_mode = OutputOverrideMode::kDisabled;
+  std::string output_override_error;
+  if (!classifyOutputOverride(output_override_, output_fx_, output_fy_,
+                              output_cx_, output_cy_, output_width_,
+                              output_height_, &output_override_mode,
+                              &output_override_error)) {
+    ROS_FATAL_STREAM("Invalid output override configuration: "
+                     << output_override_error << ". "
+                     << "Got fx=" << output_fx_ << " fy=" << output_fy_
+                     << " cx=" << output_cx_ << " cy=" << output_cy_
+                     << " width=" << output_width_
+                     << " height=" << output_height_);
+    ros::shutdown();
+    exit(EXIT_FAILURE);
+  }
+
+  const bool full_manual_override =
+      hasFullManualOutputOverride(output_override_mode);
+  if (full_manual_override) {
+    Eigen::Matrix3d manual_K = Eigen::Matrix3d::Zero();
+    manual_K(0, 0) = output_fx_;
+    manual_K(1, 1) = output_fy_;
+    manual_K(0, 2) = output_cx_;
+    manual_K(1, 2) = output_cy_;
+    manual_K(2, 2) = 1.0;
+    stereo_camera_parameters_ptr_->setManualSharedOutputParameters(
+        cv::Size(output_width_, output_height_), manual_K);
+    stereo_camera_parameters_ptr_->clearManualOutputFocalLengths();
+  } else if (output_override_mode == OutputOverrideMode::kFxFyOnly) {
+    stereo_camera_parameters_ptr_->clearManualSharedOutputParameters();
+    stereo_camera_parameters_ptr_->setManualOutputFocalLengths(output_fx_,
+                                                                output_fy_);
+  } else {
+    stereo_camera_parameters_ptr_->clearManualSharedOutputParameters();
+    stereo_camera_parameters_ptr_->clearManualOutputFocalLengths();
+  }
 
   // setup publishers
   first_camera_info_output_pub_ = nh_.advertise<sensor_msgs::CameraInfo>(
@@ -117,6 +229,11 @@ StereoUndistort::StereoUndistort(const ros::NodeHandle& nh,
             nh_private_, second_camera_namespace, CameraSide::SECOND,
             invert_T)) {
       ROS_FATAL("Loading of input camera parameters failed, exiting");
+      ros::shutdown();
+      exit(EXIT_FAILURE);
+    }
+    if (!applyManualOutputOverride()) {
+      ROS_FATAL("Applying output override failed, exiting");
       ros::shutdown();
       exit(EXIT_FAILURE);
     }
@@ -147,6 +264,27 @@ StereoUndistort::StereoUndistort(const ros::NodeHandle& nh,
     camera_sync_ptr_->registerCallback(
         boost::bind(&StereoUndistort::camerasCallback, this, _1, _2, _3, _4));
   }
+}
+
+bool StereoUndistort::applyManualOutputOverride() {
+  if (!output_override_) {
+    return true;
+  }
+  OutputOverrideMode output_override_mode = OutputOverrideMode::kDisabled;
+  std::string output_override_error;
+  if (!classifyOutputOverride(output_override_, output_fx_, output_fy_,
+                              output_cx_, output_cy_, output_width_,
+                              output_height_, &output_override_mode,
+                              &output_override_error)) {
+    ROS_ERROR_STREAM("Invalid output override configuration: "
+                     << output_override_error);
+    return false;
+  }
+  if (hasFullManualOutputOverride(output_override_mode) ||
+      output_override_mode == OutputOverrideMode::kFxFyOnly) {
+    return true;
+  }
+  return true;
 }
 
 void StereoUndistort::updateUndistorter(const CameraSide& side) {
@@ -333,6 +471,10 @@ void StereoUndistort::camerasCallback(
       !stereo_camera_parameters_ptr_->setInputCameraParameters(
           *second_camera_info_msg_in, CameraSide::SECOND)) {
     ROS_ERROR("Setting camera info failed, dropping frame");
+    return;
+  }
+  if (!applyManualOutputOverride()) {
+    ROS_ERROR("Applying output override failed, dropping frame");
     return;
   }
 

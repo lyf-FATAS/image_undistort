@@ -58,6 +58,15 @@ const std::string kDefaultSecondInputFrame = "second_camera";
 constexpr bool kDefaultRenameRadtanPlumbBob = false;
 // if the read in transforms should be inverted
 constexpr bool kDefaultInvertT = false;
+// true to override auto-generated output camera parameters.
+constexpr bool kDefaultOutputOverride = false;
+// Manual output camera intrinsics and resolution, only used when override=true.
+constexpr double kDefaultOutputFx = 0.0;
+constexpr double kDefaultOutputFy = 0.0;
+constexpr double kDefaultOutputCx = 0.0;
+constexpr double kDefaultOutputCy = 0.0;
+constexpr int kDefaultOutputWidth = 0;
+constexpr int kDefaultOutputHeight = 0;
 
 class StereoUndistort {
  public:
@@ -82,6 +91,8 @@ class StereoUndistort {
 
   void processAndSendImage(const sensor_msgs::ImageConstPtr& image_msg_in,
                            const CameraSide& side);
+
+  bool applyManualOutputOverride();
 
   // tf broadcaster
   tf::TransformBroadcaster br_;
@@ -140,6 +151,13 @@ class StereoUndistort {
   std::string first_input_frame_;
   std::string second_input_frame_;
   bool rename_radtan_plumb_bob_;
+  bool output_override_;
+  double output_fx_;
+  double output_fy_;
+  double output_cx_;
+  double output_cy_;
+  int output_width_;
+  int output_height_;
   int frame_counter_;
 };
 }
