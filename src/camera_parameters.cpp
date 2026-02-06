@@ -456,7 +456,8 @@ bool CameraParametersPair::setOutputFromInput(const double scale) {
 
 bool CameraParametersPair::setOptimalOutputCameraParameters(
     const double scale, const double output_fx_for_search,
-    const double output_fy_for_search) {
+    const double output_fy_for_search, const int output_width_for_search,
+    const int output_height_for_search) {
   constexpr bool kVerboseAutoOutSearch = false;
   if (!valid(CameraIO::INPUT)) {
     ROS_ERROR(
@@ -468,6 +469,12 @@ bool CameraParametersPair::setOptimalOutputCameraParameters(
   cv::Size resolution_estimate(
       std::ceil(input_ptr_->resolution().width * 0.1),
       std::ceil(input_ptr_->resolution().height * 0.1));
+  if (output_width_for_search > 0) {
+    resolution_estimate.width = output_width_for_search;
+  }
+  if (output_height_for_search > 0) {
+    resolution_estimate.height = output_height_for_search;
+  }
   resolution_estimate.width = std::max(1, resolution_estimate.width);
   resolution_estimate.height = std::max(1, resolution_estimate.height);
 
@@ -558,9 +565,14 @@ bool CameraParametersPair::setOptimalOutputCameraParameters(
                       std::max(1.0, scale) *
                       static_cast<double>(input_ptr_->resolution().height) *
                       kAutoResolutionCapMultiplier)));
-  resolution_estimate.width = std::min(resolution_estimate.width, max_output_width);
-  resolution_estimate.height =
-      std::min(resolution_estimate.height, max_output_height);
+  if (output_width_for_search <= 0) {
+    resolution_estimate.width =
+        std::min(resolution_estimate.width, max_output_width);
+  }
+  if (output_height_for_search <= 0) {
+    resolution_estimate.height =
+        std::min(resolution_estimate.height, max_output_height);
+  }
 
   if (kVerboseAutoOutSearch) {
     ROS_INFO_STREAM(auto_out_tag << "auto resolution caps width<="
@@ -682,6 +694,13 @@ bool CameraParametersPair::setOptimalOutputCameraParameters(
         1, static_cast<int>(std::floor(
                static_cast<double>(resolution_estimate.height) * height_scale)));
 
+    if (output_width_for_search > 0) {
+      resolution_update.width = output_width_for_search;
+    }
+    if (output_height_for_search > 0) {
+      resolution_update.height = output_height_for_search;
+    }
+
     double rel_change_x = std::numeric_limits<double>::infinity();
     double rel_change_y = std::numeric_limits<double>::infinity();
     if (prev_max_x > 0.0) {
@@ -725,7 +744,8 @@ bool CameraParametersPair::setOptimalOutputCameraParameters(
       resolution_update.height = resolution_estimate.height;
     }
 
-    if (resolution_update.width > max_output_width) {
+    if (output_width_for_search <= 0 &&
+        resolution_update.width > max_output_width) {
       if (!width_cap_warned) {
         if (kVerboseAutoOutSearch) {
           ROS_WARN_STREAM(
@@ -736,7 +756,8 @@ bool CameraParametersPair::setOptimalOutputCameraParameters(
       }
       resolution_update.width = max_output_width;
     }
-    if (resolution_update.height > max_output_height) {
+    if (output_height_for_search <= 0 &&
+        resolution_update.height > max_output_height) {
       if (!height_cap_warned) {
         if (kVerboseAutoOutSearch) {
           ROS_WARN_STREAM(
@@ -910,7 +931,10 @@ StereoCameraParameters::StereoCameraParameters(const double scale)
       manual_output_K_(Eigen::Matrix3d::Zero()),
       has_manual_output_focal_(false),
       manual_output_fx_(0.0),
-      manual_output_fy_(0.0){};
+      manual_output_fy_(0.0),
+      has_manual_output_resolution_constraints_(false),
+      manual_output_width_(0),
+      manual_output_height_(0){};
 
 bool StereoCameraParameters::setInputCameraParameters(
     const ros::NodeHandle& nh, const std::string& camera_namespace,
@@ -1025,6 +1049,23 @@ void StereoCameraParameters::clearManualOutputFocalLengths() {
 
 bool StereoCameraParameters::hasManualOutputFocalLengths() const {
   return has_manual_output_focal_;
+}
+
+void StereoCameraParameters::setManualOutputResolutionConstraints(
+    const int width, const int height) {
+  has_manual_output_resolution_constraints_ = (width > 0 || height > 0);
+  manual_output_width_ = std::max(0, width);
+  manual_output_height_ = std::max(0, height);
+}
+
+void StereoCameraParameters::clearManualOutputResolutionConstraints() {
+  has_manual_output_resolution_constraints_ = false;
+  manual_output_width_ = 0;
+  manual_output_height_ = 0;
+}
+
+bool StereoCameraParameters::hasManualOutputResolutionConstraints() const {
+  return has_manual_output_resolution_constraints_;
 }
 
 bool StereoCameraParameters::valid() const {
@@ -1159,12 +1200,6 @@ bool StereoCameraParameters::generateRectificationParameters() {
       ROS_ERROR("Failed to apply manual stereo output parameters");
       return false;
     }
-    ROS_INFO_STREAM("[RectifyOut] resolution="
-                    << manual_output_resolution_.width << "x"
-                    << manual_output_resolution_.height << " K=["
-                    << manual_output_K_(0, 0) << "," << manual_output_K_(1, 1)
-                    << "," << manual_output_K_(0, 2) << ","
-                    << manual_output_K_(1, 2) << "] (manual)");
     return true;
   }
 
@@ -1172,12 +1207,18 @@ bool StereoCameraParameters::generateRectificationParameters() {
       has_manual_output_focal_ ? manual_output_fx_ : 0.0;
   const double output_fy_for_search =
       has_manual_output_focal_ ? manual_output_fy_ : 0.0;
+  const int output_width_for_search =
+      has_manual_output_resolution_constraints_ ? manual_output_width_ : 0;
+  const int output_height_for_search =
+      has_manual_output_resolution_constraints_ ? manual_output_height_ : 0;
 
   // set individual outputs
   if (!first_.setOptimalOutputCameraParameters(
-          scale_, output_fx_for_search, output_fy_for_search) ||
+          scale_, output_fx_for_search, output_fy_for_search,
+          output_width_for_search, output_height_for_search) ||
       !second_.setOptimalOutputCameraParameters(
-          scale_, output_fx_for_search, output_fy_for_search)) {
+          scale_, output_fx_for_search, output_fy_for_search,
+          output_width_for_search, output_height_for_search)) {
     ROS_ERROR("Automatic generation of stereo output parameters failed");
     return false;
   }
@@ -1202,7 +1243,8 @@ bool StereoCameraParameters::generateRectificationParameters() {
   Eigen::Matrix3d K = Eigen::Matrix3d::Zero();
   K(0, 0) = std::max(first_.getOutputPtr()->K()(0, 0),
                      second_.getOutputPtr()->K()(0, 0));
-  K(1, 1) = K(0, 0);
+  K(1, 1) = std::max(first_.getOutputPtr()->K()(1, 1),
+                     second_.getOutputPtr()->K()(1, 1));
   K(0, 2) = static_cast<double>(resolution.width) / 2.0;
   K(1, 2) = static_cast<double>(resolution.height) / 2.0;
   K(2, 2) = 1;
@@ -1215,10 +1257,6 @@ bool StereoCameraParameters::generateRectificationParameters() {
     ROS_ERROR("Automatic generation of stereo output parameters failed");
     return false;
   }
-  ROS_INFO_STREAM("[RectifyOut] resolution=" << resolution.width << "x"
-                  << resolution.height << " K=[" << K(0, 0) << ","
-                  << K(1, 1) << "," << K(0, 2) << "," << K(1, 2) << "]");
-
   return true;
 }
 

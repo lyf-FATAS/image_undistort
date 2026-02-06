@@ -144,7 +144,9 @@ class CameraParametersPair {
 
   bool setOptimalOutputCameraParameters(
       const double scale, const double output_fx_for_search = 0.0,
-      const double output_fy_for_search = 0.0);
+      const double output_fy_for_search = 0.0,
+      const int output_width_for_search = 0,
+      const int output_height_for_search = 0);
 
   const DistortionProcessing& distortionProcessing() const;
 
@@ -202,6 +204,10 @@ class StereoCameraParameters {
   void setManualOutputFocalLengths(const double fx, const double fy);
   void clearManualOutputFocalLengths();
   bool hasManualOutputFocalLengths() const;
+  void setManualOutputResolutionConstraints(const int width,
+                                            const int height);
+  void clearManualOutputResolutionConstraints();
+  bool hasManualOutputResolutionConstraints() const;
 
   const CameraParametersPair& getFirst() const;
   const CameraParametersPair& getSecond() const;
@@ -221,6 +227,9 @@ class StereoCameraParameters {
   bool has_manual_output_focal_;
   double manual_output_fx_;
   double manual_output_fy_;
+  bool has_manual_output_resolution_constraints_;
+  int manual_output_width_;
+  int manual_output_height_;
 };
 }  // namespace image_undistort
 #endif  // CAMERA_PARAMETERS_H

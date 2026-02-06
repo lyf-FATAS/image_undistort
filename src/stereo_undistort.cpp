@@ -4,65 +4,68 @@
 namespace image_undistort {
 
 namespace {
-enum class OutputOverrideMode { kDisabled, kFxFyOnly, kFull };
+enum class OutputOverrideMode {
+  kDisabled = 0,
+  kFullManualAll6 = 1,
+  kSearchWithManualFocal = 2,
+  kSearchWithScaleFocal = 3
+};
 
-bool classifyOutputOverride(const bool output_override, const double fx,
-                            const double fy, const double cx,
-                            const double cy, const int width,
-                            const int height, OutputOverrideMode* mode,
-                            std::string* error) {
+bool hasValidFocalPair(const bool output_override, const double fx,
+                       const double fy, std::string* error) {
   if (!output_override) {
-    *mode = OutputOverrideMode::kDisabled;
     return true;
   }
-
-  if (fx <= 0.0 || fy <= 0.0) {
+  const bool has_fx = fx > 0.0;
+  const bool has_fy = fy > 0.0;
+  if (has_fx != has_fy) {
     if (error != nullptr) {
-      *error = "output_override=true requires output_fx and output_fy > 0";
+      *error = "if focal is specified, output_fx and output_fy must both be "
+               "set; all other fields (cx/cy/width/height) are optional";
     }
     return false;
   }
-
-  const bool has_cx = cx > 0.0;
-  const bool has_cy = cy > 0.0;
-  const bool has_width = width > 0;
-  const bool has_height = height > 0;
-
-  if (has_cx != has_cy) {
-    if (error != nullptr) {
-      *error = "output_cx and output_cy must be both set or both unset";
-    }
-    return false;
-  }
-  if (has_width != has_height) {
-    if (error != nullptr) {
-      *error =
-          "output_width and output_height must be both set or both unset";
-    }
-    return false;
-  }
-
-  if (!has_cx && !has_width) {
-    *mode = OutputOverrideMode::kFxFyOnly;
-    return true;
-  }
-  if (has_cx && has_width) {
-    *mode = OutputOverrideMode::kFull;
-    return true;
-  }
-
-  if (error != nullptr) {
-    *error =
-        "only three modes are allowed: "
-        "(1) output_override=false, "
-        "(2) output_override=true with fx/fy only, "
-        "(3) output_override=true with fx/fy/cx/cy/width/height all set";
-  }
-  return false;
+  return true;
 }
 
-bool hasFullManualOutputOverride(const OutputOverrideMode mode) {
-  return mode == OutputOverrideMode::kFull;
+bool hasFullManualOutputOverride(const bool output_override, const double fx,
+                                 const double fy, const double cx,
+                                 const double cy, const int width,
+                                 const int height) {
+  return output_override && fx > 0.0 && fy > 0.0 && cx > 0.0 && cy > 0.0 &&
+         width > 0 && height > 0;
+}
+
+OutputOverrideMode resolveOutputOverrideMode(const bool output_override,
+                                             const double fx, const double fy,
+                                             const double cx, const double cy,
+                                             const int width,
+                                             const int height) {
+  if (!output_override) {
+    return OutputOverrideMode::kDisabled;
+  }
+  if (hasFullManualOutputOverride(output_override, fx, fy, cx, cy, width,
+                                  height)) {
+    return OutputOverrideMode::kFullManualAll6;
+  }
+  if (fx > 0.0 && fy > 0.0) {
+    return OutputOverrideMode::kSearchWithManualFocal;
+  }
+  return OutputOverrideMode::kSearchWithScaleFocal;
+}
+
+const char* outputOverrideModeName(const OutputOverrideMode mode) {
+  switch (mode) {
+    case OutputOverrideMode::kDisabled:
+      return "disabled";
+    case OutputOverrideMode::kFullManualAll6:
+      return "full_manual_all_6";
+    case OutputOverrideMode::kSearchWithManualFocal:
+      return "manual_focal_plus_optional_resolution_and_principal_point";
+    case OutputOverrideMode::kSearchWithScaleFocal:
+      return "scale_focal_plus_optional_resolution_and_principal_point";
+  }
+  return "unknown";
 }
 }  // namespace
 
@@ -169,12 +172,9 @@ StereoUndistort::StereoUndistort(const ros::NodeHandle& nh,
                     << " cy=" << output_cy_ << " width=" << output_width_
                     << " height=" << output_height_);
   }
-  OutputOverrideMode output_override_mode = OutputOverrideMode::kDisabled;
   std::string output_override_error;
-  if (!classifyOutputOverride(output_override_, output_fx_, output_fy_,
-                              output_cx_, output_cy_, output_width_,
-                              output_height_, &output_override_mode,
-                              &output_override_error)) {
+  if (!hasValidFocalPair(output_override_, output_fx_, output_fy_,
+                         &output_override_error)) {
     ROS_FATAL_STREAM("Invalid output override configuration: "
                      << output_override_error << ". "
                      << "Got fx=" << output_fx_ << " fy=" << output_fy_
@@ -185,25 +185,41 @@ StereoUndistort::StereoUndistort(const ros::NodeHandle& nh,
     exit(EXIT_FAILURE);
   }
 
-  const bool full_manual_override =
-      hasFullManualOutputOverride(output_override_mode);
-  if (full_manual_override) {
-    Eigen::Matrix3d manual_K = Eigen::Matrix3d::Zero();
-    manual_K(0, 0) = output_fx_;
-    manual_K(1, 1) = output_fy_;
-    manual_K(0, 2) = output_cx_;
-    manual_K(1, 2) = output_cy_;
-    manual_K(2, 2) = 1.0;
-    stereo_camera_parameters_ptr_->setManualSharedOutputParameters(
-        cv::Size(output_width_, output_height_), manual_K);
-    stereo_camera_parameters_ptr_->clearManualOutputFocalLengths();
-  } else if (output_override_mode == OutputOverrideMode::kFxFyOnly) {
+  const OutputOverrideMode output_override_mode =
+      resolveOutputOverrideMode(output_override_, output_fx_, output_fy_,
+                                output_cx_, output_cy_, output_width_,
+                                output_height_);
+  ROS_INFO_STREAM("[OutputOverrideMode] " << outputOverrideModeName(output_override_mode));
+
+  if (output_override_mode == OutputOverrideMode::kDisabled) {
     stereo_camera_parameters_ptr_->clearManualSharedOutputParameters();
-    stereo_camera_parameters_ptr_->setManualOutputFocalLengths(output_fx_,
-                                                                output_fy_);
+    stereo_camera_parameters_ptr_->clearManualOutputFocalLengths();
+    stereo_camera_parameters_ptr_->clearManualOutputResolutionConstraints();
   } else {
-    stereo_camera_parameters_ptr_->clearManualSharedOutputParameters();
-    stereo_camera_parameters_ptr_->clearManualOutputFocalLengths();
+    if (output_override_mode == OutputOverrideMode::kFullManualAll6) {
+      Eigen::Matrix3d manual_K = Eigen::Matrix3d::Zero();
+      manual_K(0, 0) = output_fx_;
+      manual_K(1, 1) = output_fy_;
+      manual_K(0, 2) = output_cx_;
+      manual_K(1, 2) = output_cy_;
+      manual_K(2, 2) = 1.0;
+      stereo_camera_parameters_ptr_->setManualSharedOutputParameters(
+          cv::Size(output_width_, output_height_), manual_K);
+      stereo_camera_parameters_ptr_->clearManualOutputFocalLengths();
+      stereo_camera_parameters_ptr_->clearManualOutputResolutionConstraints();
+    } else if (output_override_mode ==
+               OutputOverrideMode::kSearchWithManualFocal) {
+      stereo_camera_parameters_ptr_->clearManualSharedOutputParameters();
+      stereo_camera_parameters_ptr_->setManualOutputFocalLengths(output_fx_,
+                                                                  output_fy_);
+      stereo_camera_parameters_ptr_->setManualOutputResolutionConstraints(
+          output_width_, output_height_);
+    } else {
+      stereo_camera_parameters_ptr_->clearManualSharedOutputParameters();
+      stereo_camera_parameters_ptr_->clearManualOutputFocalLengths();
+      stereo_camera_parameters_ptr_->setManualOutputResolutionConstraints(
+          output_width_, output_height_);
+    }
   }
 
   // setup publishers
@@ -270,21 +286,63 @@ bool StereoUndistort::applyManualOutputOverride() {
   if (!output_override_) {
     return true;
   }
-  OutputOverrideMode output_override_mode = OutputOverrideMode::kDisabled;
   std::string output_override_error;
-  if (!classifyOutputOverride(output_override_, output_fx_, output_fy_,
-                              output_cx_, output_cy_, output_width_,
-                              output_height_, &output_override_mode,
-                              &output_override_error)) {
+  if (!hasValidFocalPair(output_override_, output_fx_, output_fy_,
+                         &output_override_error)) {
     ROS_ERROR_STREAM("Invalid output override configuration: "
                      << output_override_error);
     return false;
   }
-  if (hasFullManualOutputOverride(output_override_mode) ||
-      output_override_mode == OutputOverrideMode::kFxFyOnly) {
+
+  auto log_final_output = [this]() {
+    if (!stereo_camera_parameters_ptr_->valid(CameraSide::FIRST,
+                                              CameraIO::OUTPUT)) {
+      return;
+    }
+    const std::shared_ptr<OutputCameraParameters>& output_ptr =
+        stereo_camera_parameters_ptr_->getFirst().getOutputPtr();
+    const cv::Size& resolution = output_ptr->resolution();
+    const Eigen::Matrix3d& K = output_ptr->K();
+    ROS_INFO_STREAM("[RectifyOut] resolution=" << resolution.width << "x"
+                    << resolution.height << " K=[" << K(0, 0) << ","
+                    << K(1, 1) << "," << K(0, 2) << "," << K(1, 2) << "]");
+  };
+
+  if (hasFullManualOutputOverride(output_override_, output_fx_, output_fy_,
+                                  output_cx_, output_cy_, output_width_,
+                                  output_height_)) {
+    log_final_output();
     return true;
   }
-  return true;
+  if (!stereo_camera_parameters_ptr_->valid()) {
+    ROS_ERROR("Cannot apply manual output override before stereo parameters "
+              "are valid");
+    return false;
+  }
+
+  // For non-full-manual override modes, fx/fy and optional width/height are
+  // already enforced inside rectification search. Only optional cx/cy are
+  // applied here.
+  if (output_cx_ <= 0.0 && output_cy_ <= 0.0) {
+    log_final_output();
+    return true;
+  }
+
+  const cv::Size resolution =
+      stereo_camera_parameters_ptr_->getFirst().getOutputPtr()->resolution();
+  Eigen::Matrix3d K = stereo_camera_parameters_ptr_->getFirst().getOutputPtr()->K();
+  K(0, 2) = (output_cx_ > 0.0) ? output_cx_
+                               : static_cast<double>(resolution.width) / 2.0;
+  K(1, 2) = (output_cy_ > 0.0) ? output_cy_
+                               : static_cast<double>(resolution.height) / 2.0;
+  K(2, 2) = 1.0;
+
+  const bool success = stereo_camera_parameters_ptr_->setSharedOutputCameraParameters(
+      resolution, K);
+  if (success) {
+    log_final_output();
+  }
+  return success;
 }
 
 void StereoUndistort::updateUndistorter(const CameraSide& side) {
